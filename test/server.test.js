@@ -76,7 +76,13 @@ test('serves the game and reports the selected local port', async t => {
   const { httpUrl } = await startTestServer(t);
   const page = await fetch(httpUrl);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /SlashMate/);
+  const pageHtml = await page.text();
+  assert.match(pageHtml, /SlashMate/);
+  assert.match(pageHtml, /network-client\.js\?v=3/);
+
+  const client = await fetch(`${httpUrl}/js/network-client.js?v=3`);
+  assert.equal(client.status, 200);
+  assert.equal(client.headers.get('cache-control'), 'no-store');
 
   const infoResponse = await fetch(`${httpUrl}/api/info`);
   assert.equal(infoResponse.status, 200);

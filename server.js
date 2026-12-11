@@ -229,7 +229,7 @@ function createServer(options = {}) {
       response.writeHead(200, {
         'Content-Type': contentType(filePath),
         'Content-Length': data.length,
-        'Cache-Control': path.basename(filePath) === 'index.html' ? 'no-store' : 'public, max-age=3600',
+        'Cache-Control': path.basename(filePath) === 'index.html' || relativePath === 'js/network-client.js' ? 'no-store' : 'public, max-age=3600',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'strict-origin-when-cross-origin'
       });
