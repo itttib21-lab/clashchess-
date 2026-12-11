@@ -1,0 +1,318 @@
+(function () {
+  'use strict';
+
+  const listeners = new Map();
+  let socket = null;
+  let connecting = null;
+
+  function emit(type, payload) {
+    const current = listeners.get(type);
+    if (current) {
+      for (const listener of [...current]) {
+        try { listener(payload); } catch (error) { console.error('Network listener failed:', error); }
+      }
+    }
+  }
+
+  const network = {
+    on(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(listener);
+      return () => listeners.get(type)?.delete(listener);
+    },
+
+    connect() {
+      if (socket && socket.readyState === WebSocket.OPEN) return Promise.resolve();
+      if (connecting) return connecting;
+
+      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const address = `${scheme}//${window.location.host}/ws`;
+      connecting = new Promise((resolve, reject) => {
+        let settled = false;
+        let ws;
+        try { ws = new WebSocket(address); } catch (error) {
+          connecting = null;
+          reject(error);
+          return;
+        }
+        socket = ws;
+
+        ws.addEventListener('open', () => {
+          if (socket !== ws) return;
+          settled = true;
+          connecting = null;
+          emit('connectionOpen');
+          resolve();
+        });
+
+        ws.addEventListener('message', event => {
+          let message;
+          try { message = JSON.parse(event.data); } catch (_) { return; }
+          if (message && typeof message.type === 'string') emit(message.type, message);
+        });
+
+        ws.addEventListener('error', () => {
+          emit('connectionError');
+          if (!settled) {
+            settled = true;
+            connecting = null;
+            reject(new Error('Не удалось подключиться к серверу. Проверьте, что SlashMate-Server.exe запущен.'));
+          }
+        });
+
+        ws.addEventListener('close', () => {
+          if (socket === ws) socket = null;
+          connecting = null;
+          emit('connectionClosed');
+          if (!settled) {
+            settled = true;
+            reject(new Error('Соединение с сервером закрыто.'));
+          }
+        });
+      });
+      return connecting;
+    },
+
+    send(message) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+      try {
+        socket.send(JSON.stringify(message));
+        return true;
+      } catch (error) {
+        console.error('Could not send multiplayer message:', error);
+        return false;
+      }
+    },
+
+    get connected() {
+      return !!socket && socket.readyState === WebSocket.OPEN;
+    },
+
+    disconnect() {
+      const oldSocket = socket;
+      socket = null;
+      connecting = null;
+      if (oldSocket && oldSocket.readyState < WebSocket.CLOSING) oldSocket.close();
+    },
+
+    async getServerInfo() {
+      try {
+        const response = await fetch('/api/info', { cache: 'no-store' });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch (_) {
+        return null;
+      }
+    }
+  };
+
+  window.SlashMateNet = network;
+
+  const overlay = document.getElementById('net-dialog');
+  const content = document.getElementById('net-content');
+  let currentOptions = null;
+  let subscriptions = [];
+  let roomCode = '';
+
+  const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+
+  function subscribe(type, callback) {
+    subscriptions.push(network.on(type, callback));
+  }
+
+  function clearSubscriptions() {
+    subscriptions.forEach(unsubscribe => unsubscribe());
+    subscriptions = [];
+  }
+
+  function show() {
+    overlay.hidden = false;
+    overlay.classList.add('is-open');
+    overlay.setAttribute('aria-hidden', 'false');
+  }
+
+  function close(options = {}) {
+    if (options.leave && network.connected) network.send({ type: 'leaveRoom' });
+    clearSubscriptions();
+    roomCode = '';
+    overlay.classList.remove('is-open');
+    overlay.setAttribute('aria-hidden', 'true');
+    window.setTimeout(() => { if (!overlay.classList.contains('is-open')) overlay.hidden = true; }, 180);
+    if (options.disconnect) network.disconnect();
+    currentOptions = null;
+  }
+
+  function feedback(message, kind = 'error') {
+    const box = content.querySelector('[data-feedback]');
+    if (!box) return;
+    box.textContent = message;
+    box.className = `net-feedback ${kind}`;
+  }
+
+  function showHome(errorText = '') {
+    const savedName = (() => {
+      try { return localStorage.getItem('slashmate_name') || ''; } catch (_) { return ''; }
+    })();
+    content.innerHTML = `
+      <div class="net-kicker">ИГРА ПО СЕТИ</div>
+      <h2>Мультиплеер</h2>
+      <p class="net-lead">Создайте комнату или введите код друга. Хозяин комнаты запускает сервер и делится адресом по локальной сети.</p>
+      <label class="net-label">Ваше имя
+        <input id="net-name" maxlength="20" autocomplete="nickname" placeholder="Например, Игрок" value="${escapeHtml(savedName)}">
+      </label>
+      <button class="net-button primary" id="net-create">Создать комнату</button>
+      <div class="net-divider"><span>или подключиться</span></div>
+      <label class="net-label">Код комнаты
+        <input id="net-code" maxlength="5" autocomplete="off" inputmode="text" placeholder="ABCDE" class="net-code-input">
+      </label>
+      <button class="net-button secondary" id="net-join">Подключиться</button>
+      <div data-feedback class="net-feedback">${errorText ? escapeHtml(errorText) : ''}</div>
+      <div class="net-help"><strong>Важно:</strong> для игры по Wi‑Fi оба игрока должны открыть игру по адресу компьютера-хоста, который показывает сервер. Для игры через интернет потребуется настроить проброс порта 3000.</div>
+      <button class="net-close-link" id="net-cancel">Отмена</button>
+    `;
+
+    const nameInput = content.querySelector('#net-name');
+    const saveName = () => {
+      const value = nameInput.value.trim().slice(0, 20) || 'Игрок';
+      try { localStorage.setItem('slashmate_name', value); } catch (_) {}
+      return value;
+    };
+    const deck = Array.isArray(currentOptions?.deck) ? currentOptions.deck.slice(0, 6) : [];
+    const masters = Array.isArray(currentOptions?.masters) ? currentOptions.masters.slice(0, 30) : [];
+
+    content.querySelector('#net-create').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      feedback('Подключаемся к серверу…', 'working');
+      try {
+        await network.connect();
+        network.send({
+          type: 'createRoom', name: saveName(), deck, masters,
+          mode: currentOptions?.mode || 'standard'
+        });
+      } catch (error) {
+        button.disabled = false;
+        feedback(error.message || 'Не удалось подключиться к серверу.');
+      }
+    });
+
+    content.querySelector('#net-join').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const code = content.querySelector('#net-code').value.trim().toUpperCase();
+      if (!code) {
+        feedback('Введите код комнаты.');
+        return;
+      }
+      button.disabled = true;
+      feedback('Подключаемся к серверу…', 'working');
+      try {
+        await network.connect();
+        network.send({ type: 'joinRoom', code, name: saveName(), deck, masters });
+      } catch (error) {
+        button.disabled = false;
+        feedback(error.message || 'Не удалось подключиться к серверу.');
+      }
+    });
+
+    content.querySelector('#net-code').addEventListener('input', event => {
+      event.currentTarget.value = event.currentTarget.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
+    });
+    content.querySelector('#net-cancel').addEventListener('click', () => close({ leave: true, disconnect: true }));
+  }
+
+  async function showWaiting(message) {
+    content.innerHTML = `
+      <div class="net-kicker">КОМНАТА СОЗДАНА</div>
+      <h2>Пригласите соперника</h2>
+      <p class="net-lead">Передайте код и адрес хоста второму игроку. Игра начнётся автоматически, когда он подключится.</p>
+      <div class="net-code-large" id="net-room-code">${escapeHtml(roomCode)}</div>
+      <button class="net-button secondary" id="net-copy-code">Скопировать код</button>
+      <div class="net-address-card">
+        <strong>Адрес для второго игрока</strong>
+        <div id="net-addresses" class="net-address-list">Ищем адрес компьютера…</div>
+      </div>
+      <div class="net-waiting"><span class="net-spinner"></span><span id="net-wait-message">${escapeHtml(message)}</span></div>
+      <div data-feedback class="net-feedback"></div>
+      <button class="net-close-link" id="net-cancel-room">Отменить комнату</button>
+    `;
+    content.querySelector('#net-copy-code').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(roomCode);
+        feedback('Код скопирован.', 'success');
+      } catch (_) {
+        feedback(`Код комнаты: ${roomCode}`, 'success');
+      }
+    });
+    content.querySelector('#net-cancel-room').addEventListener('click', () => close({ leave: true, disconnect: true }));
+
+    const info = await network.getServerInfo();
+    if (!overlay.classList.contains('is-open')) return;
+    const target = content.querySelector('#net-addresses');
+    if (!target) return;
+    target.textContent = '';
+    const urls = info && Array.isArray(info.lanUrls) ? info.lanUrls : [];
+    if (urls.length) {
+      for (const url of urls) {
+        const line = document.createElement('div');
+        line.className = 'net-address';
+        line.textContent = url;
+        target.appendChild(line);
+      }
+    } else {
+      const line = document.createElement('div');
+      line.className = 'net-address';
+      line.textContent = window.location.origin;
+      target.appendChild(line);
+    }
+  }
+
+  function open(options = {}) {
+    currentOptions = options;
+    roomCode = '';
+    clearSubscriptions();
+    show();
+    showHome();
+
+    subscribe('roomCreated', message => {
+      roomCode = message.code;
+      showWaiting('Ожидаем второго игрока…');
+    });
+    subscribe('roomJoined', message => {
+      roomCode = message.code;
+      showWaiting('Соперник найден. Подготовка матча…');
+    });
+    subscribe('gameStart', message => {
+      window.SLASHMATE_NETWORK_GAME = message;
+      const onStart = currentOptions?.onStart;
+      close();
+      if (typeof onStart === 'function') onStart(message);
+    });
+    subscribe('serverError', message => {
+      const feedbackBox = content.querySelector('[data-feedback]');
+      if (feedbackBox) feedback(message.message || 'Ошибка сервера.');
+      const buttons = content.querySelectorAll('button');
+      buttons.forEach(button => { button.disabled = false; });
+    });
+    subscribe('opponentLeft', message => {
+      const feedbackBox = content.querySelector('[data-feedback]');
+      if (feedbackBox) feedbackBox.textContent = message.message || 'Соперник отключился.';
+    });
+    subscribe('connectionClosed', () => {
+      const feedbackBox = content.querySelector('[data-feedback]');
+      if (overlay.classList.contains('is-open') && feedbackBox) {
+        feedback('Соединение с сервером потеряно. Проверьте, что сервер всё ещё запущен.');
+      }
+    });
+    content.querySelector('#net-name')?.focus();
+  }
+
+  window.SlashMateMultiplayer = { open, close };
+
+  overlay.querySelector('[data-net-backdrop]')?.addEventListener('click', () => close({ leave: true, disconnect: true }));
+  overlay.querySelector('.net-panel')?.addEventListener('click', event => event.stopPropagation());
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && overlay.classList.contains('is-open')) close({ leave: true, disconnect: true });
+  });
+})();

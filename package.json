@@ -1,0 +1,23 @@
+{
+  "name": "slashmate-multiplayer-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Локальный WebSocket-сервер для мультиплеера SlashMate",
+  "main": "server.js",
+  "bin": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/server.test.js",
+    "build:windows": "node scripts/build-sea.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1",
+    "postject": "^1.0.0-alpha.6"
+  }
+}
