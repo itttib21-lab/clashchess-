@@ -188,12 +188,13 @@
     content.innerHTML = `
       <div class="net-kicker">ИГРА ПО СЕТИ</div>
       <h2>Мультиплеер</h2>
-      <p class="net-lead">Создайте комнату или введите код друга. Хозяин комнаты запускает сервер и делится адресом по локальной сети.</p>
+      <p class="net-lead">Нажмите «Найти матч», чтобы автоматически встретить соперника на этом сервере. Для общего поиска оба игрока должны открыть один и тот же публичный адрес сервера.</p>
       <label class="net-label">Ваше имя
         <input id="net-name" maxlength="20" autocomplete="nickname" placeholder="Например, Игрок" value="${escapeHtml(savedName)}">
       </label>
-      <button class="net-button primary" id="net-create">Создать комнату</button>
-      <div class="net-divider"><span>или подключиться</span></div>
+      <button class="net-button primary" id="net-find">Найти матч</button>
+      <button class="net-button secondary" id="net-create">Создать комнату и отправить код</button>
+      <div class="net-divider"><span>или подключиться по коду</span></div>
       <label class="net-label">Код комнаты
         <input id="net-code" maxlength="5" autocomplete="off" inputmode="text" placeholder="ABCDE" class="net-code-input">
       </label>
@@ -212,16 +213,34 @@
     const deck = Array.isArray(currentOptions?.deck) ? currentOptions.deck.slice(0, 6) : [];
     const masters = Array.isArray(currentOptions?.masters) ? currentOptions.masters.slice(0, 30) : [];
 
+    content.querySelector('#net-find').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      feedback('Подключаемся к серверу поиска…', 'working');
+      try {
+        await network.connect();
+        const sent = network.send({
+          type: 'quickMatch', name: saveName(), deck, masters,
+          mode: currentOptions?.mode || 'standard'
+        });
+        if (!sent) throw new Error('Соединение с сервером закрыто. Попробуйте ещё раз.');
+      } catch (error) {
+        button.disabled = false;
+        feedback(error.message || 'Не удалось начать поиск.');
+      }
+    });
+
     content.querySelector('#net-create').addEventListener('click', async event => {
       const button = event.currentTarget;
       button.disabled = true;
       feedback('Подключаемся к серверу…', 'working');
       try {
         await network.connect();
-        network.send({
+        const sent = network.send({
           type: 'createRoom', name: saveName(), deck, masters,
           mode: currentOptions?.mode || 'standard'
         });
+        if (!sent) throw new Error('Соединение с сервером закрыто. Попробуйте ещё раз.');
       } catch (error) {
         button.disabled = false;
         feedback(error.message || 'Не удалось подключиться к серверу.');
@@ -239,7 +258,8 @@
       feedback('Подключаемся к серверу…', 'working');
       try {
         await network.connect();
-        network.send({ type: 'joinRoom', code, name: saveName(), deck, masters });
+        const sent = network.send({ type: 'joinRoom', code, name: saveName(), deck, masters });
+        if (!sent) throw new Error('Соединение с сервером закрыто. Попробуйте ещё раз.');
       } catch (error) {
         button.disabled = false;
         feedback(error.message || 'Не удалось подключиться к серверу.');
@@ -250,6 +270,27 @@
       event.currentTarget.value = event.currentTarget.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
     });
     content.querySelector('#net-cancel').addEventListener('click', () => close({ leave: true, disconnect: true }));
+  }
+
+  function showMatchmakingWaiting(message = {}) {
+    const waitingCount = Number.isInteger(message.playersWaiting) ? message.playersWaiting : 1;
+    content.innerHTML = `
+      <div class="net-kicker">БЫСТРЫЙ ПОИСК</div>
+      <h2>Ищем соперника</h2>
+      <p class="net-lead">Поиск идёт среди игроков, подключённых к этому же серверу и выбравших тот же режим. Оставьте окно открытым.</p>
+      <div class="net-waiting"><span class="net-spinner"></span><span>Вы в очереди. Сейчас ожидают: ${waitingCount}</span></div>
+      <div data-feedback class="net-feedback working">Как только найдётся соперник, матч начнётся автоматически.</div>
+      <button class="net-close-link" id="net-cancel-match">Отменить поиск</button>
+    `;
+    content.querySelector('#net-cancel-match').addEventListener('click', event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      if (!network.send({ type: 'cancelMatch' })) {
+        showHome('Соединение с сервером потеряно. Откройте сервер заново и повторите поиск.');
+        return;
+      }
+      feedback('Отменяем поиск…', 'working');
+    });
   }
 
   async function showWaiting(message) {
@@ -337,6 +378,9 @@
       roomCode = message.code;
       showWaiting('Соперник найден. Подготовка матча…');
     });
+    subscribe('matchWaiting', message => showMatchmakingWaiting(message));
+    subscribe('matchFound', () => feedback('Соперник найден. Подготовка матча…', 'working'));
+    subscribe('matchCancelled', message => showHome(message.message || 'Поиск отменён.'));
     subscribe('gameStart', message => {
       window.SLASHMATE_NETWORK_GAME = message;
       const onStart = currentOptions?.onStart;

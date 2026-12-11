@@ -78,9 +78,9 @@ test('serves the game and reports the selected local port', async t => {
   assert.equal(page.status, 200);
   const pageHtml = await page.text();
   assert.match(pageHtml, /SlashMate/);
-  assert.match(pageHtml, /network-client\.js\?v=4/);
+  assert.match(pageHtml, /network-client\.js\?v=5/);
 
-  const client = await fetch(`${httpUrl}/js/network-client.js?v=4`);
+  const client = await fetch(`${httpUrl}/js/network-client.js?v=5`);
   assert.equal(client.status, 200);
   assert.equal(client.headers.get('cache-control'), 'no-store');
 
@@ -94,6 +94,56 @@ test('serves the game and reports the selected local port', async t => {
 
   const traversal = await fetch(`${httpUrl}/%2e%2e/server.js`);
   assert.notEqual(traversal.status, 200);
+});
+
+test('quick match pairs online players by mode and lets a player cancel the queue', async t => {
+  const { httpUrl, wsUrl } = await startTestServer(t);
+  const first = makeClient(wsUrl);
+  const otherMode = makeClient(wsUrl);
+  const second = makeClient(wsUrl);
+  const peers = [first, otherMode, second];
+  t.after(() => {
+    for (const peer of peers) {
+      try { peer.socket.terminate(); } catch (_) {}
+    }
+  });
+
+  await Promise.all(peers.map(peer => new Promise((resolve, reject) => {
+    peer.socket.once('open', resolve);
+    peer.socket.once('error', reject);
+  })));
+  await Promise.all(peers.map(peer => peer.waitFor('connected')));
+  const deck = ['pawn', 'knight', 'bishop'];
+
+  first.send({ type: 'quickMatch', name: 'First', deck, masters: [], mode: 'blitz' });
+  const firstWaiting = await first.waitFor('matchWaiting');
+  assert.equal(firstWaiting.mode, 'blitz');
+  assert.equal(firstWaiting.playersWaiting, 1);
+
+  otherMode.send({ type: 'quickMatch', name: 'Other mode', deck, masters: [], mode: 'standard' });
+  await otherMode.waitFor('matchWaiting');
+  otherMode.send({ type: 'cancelMatch' });
+  assert.equal((await otherMode.waitFor('matchCancelled')).message, 'Поиск отменён.');
+
+  const firstFoundPromise = first.waitFor('matchFound');
+  const secondFoundPromise = second.waitFor('matchFound');
+  const firstStartPromise = first.waitFor('gameStart');
+  const secondStartPromise = second.waitFor('gameStart');
+  second.send({ type: 'quickMatch', name: 'Second', deck, masters: [], mode: 'blitz' });
+  const [firstFound, secondFound, firstStart, secondStart] = await Promise.all([
+    firstFoundPromise, secondFoundPromise, firstStartPromise, secondStartPromise
+  ]);
+
+  assert.equal(firstFound.side, 'white');
+  assert.equal(secondFound.side, 'black');
+  assert.equal(firstFound.code, secondFound.code);
+  assert.equal(firstStart.side, 'white');
+  assert.equal(secondStart.side, 'black');
+  assert.equal(firstStart.mode, 'blitz');
+  assert.equal(firstStart.players.white.name, 'First');
+  assert.equal(firstStart.players.black.name, 'Second');
+  const health = await (await fetch(`${httpUrl}/healthz`)).json();
+  assert.equal(health.waitingPlayers, 0);
 });
 
 test('creates a two-player room and relays validated moves and host snapshots', async t => {

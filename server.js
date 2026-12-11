@@ -156,8 +156,41 @@ function createServer(options = {}) {
   const requestedPort = Number.isInteger(options.port) ? options.port : 3000;
   const rooms = new Map();
   const clients = new Set();
+  const matchQueue = [];
   const maxQueuedMoves = 8;
+  const maxMatchQueue = 500;
   let httpServer;
+
+  function removeFromMatchQueue(peer) {
+    const entry = peer && peer.matchQueueEntry;
+    if (!entry) return false;
+    peer.matchQueueEntry = null;
+    const index = matchQueue.indexOf(entry);
+    if (index >= 0) matchQueue.splice(index, 1);
+    return index >= 0;
+  }
+
+  function createRoomRecord(mode) {
+    const code = makeRoomCode(rooms);
+    const room = {
+      code,
+      mode,
+      started: false,
+      players: { white: null, black: null },
+      moveQueue: [],
+      pendingMove: null,
+      lastSnapshotAt: 0
+    };
+    rooms.set(code, room);
+    return room;
+  }
+
+  function attachPlayer(room, side, player, peer) {
+    room.players[side] = { ...player, peer };
+    peer.room = room;
+    peer.side = side;
+    peer.player = player;
+  }
 
   function getRoomInfoPort() {
     const address = httpServer && httpServer.address();
@@ -207,7 +240,7 @@ function createServer(options = {}) {
       return;
     }
     if (pathname === '/healthz') {
-      jsonResponse(response, 200, { ok: true, rooms: rooms.size });
+      jsonResponse(response, 200, { ok: true, rooms: rooms.size, waitingPlayers: matchQueue.length });
       return;
     }
 
@@ -270,6 +303,7 @@ function createServer(options = {}) {
   }
 
   function leaveRoom(peer, notifyOpponent = true) {
+    removeFromMatchQueue(peer);
     const room = peer.room;
     if (!room) return;
     const side = peer.side;
@@ -329,6 +363,43 @@ function createServer(options = {}) {
     if (options.log) console.log(`[room ${room.code}] игра началась: ${players.white.name} против ${players.black.name}`);
   }
 
+  function enqueueQuickMatch(peer, message) {
+    if (peer.room) leaveRoom(peer, true);
+    removeFromMatchQueue(peer);
+    const player = makePlayer(message);
+    if (player.error) return tellError(peer, player.error);
+    const mode = GAME_MODES.has(message.mode) ? message.mode : 'standard';
+    const opponentIndex = matchQueue.findIndex(entry =>
+      entry.mode === mode && entry.peer !== peer && entry.peer.ws.readyState === WebSocket.OPEN
+    );
+
+    if (opponentIndex < 0) {
+      if (matchQueue.length >= maxMatchQueue) return tellError(peer, 'Очередь поиска переполнена. Попробуйте позже.');
+      const entry = { peer, player, mode, queuedAt: Date.now() };
+      matchQueue.push(entry);
+      peer.matchQueueEntry = entry;
+      const playersWaiting = matchQueue.filter(candidate => candidate.mode === mode).length;
+      send(peer, { type: 'matchWaiting', mode, playersWaiting });
+      if (options.log) console.log(`[matchmaking] ${player.name} ожидает соперника (${mode})`);
+      return;
+    }
+
+    const [waiting] = matchQueue.splice(opponentIndex, 1);
+    waiting.peer.matchQueueEntry = null;
+    let room;
+    try { room = createRoomRecord(mode); } catch (error) {
+      matchQueue.unshift(waiting);
+      waiting.peer.matchQueueEntry = waiting;
+      return tellError(peer, error.message);
+    }
+    attachPlayer(room, 'white', waiting.player, waiting.peer);
+    attachPlayer(room, 'black', player, peer);
+    send(waiting.peer, { type: 'matchFound', code: room.code, side: 'white', mode, opponent: player.name });
+    send(peer, { type: 'matchFound', code: room.code, side: 'black', mode, opponent: waiting.player.name });
+    if (options.log) console.log(`[matchmaking] найден матч: ${waiting.player.name} против ${player.name} (${mode})`);
+    startRoom(room);
+  }
+
   function handleMessage(peer, message) {
     if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.type !== 'string') {
       tellError(peer, 'Неверный формат сообщения.');
@@ -336,32 +407,21 @@ function createServer(options = {}) {
     }
 
     if (message.type === 'createRoom') {
+      removeFromMatchQueue(peer);
       if (peer.room) leaveRoom(peer, true);
       const player = makePlayer(message);
       if (player.error) return tellError(peer, player.error);
       const mode = GAME_MODES.has(message.mode) ? message.mode : 'standard';
-      let code;
-      try { code = makeRoomCode(rooms); } catch (error) { return tellError(peer, error.message); }
-      const room = {
-        code,
-        mode,
-        started: false,
-        players: { white: null, black: null },
-        moveQueue: [],
-        pendingMove: null,
-        lastSnapshotAt: 0
-      };
-      room.players.white = { ...player, peer };
-      rooms.set(code, room);
-      peer.room = room;
-      peer.side = 'white';
-      peer.player = player;
-      send(peer, { type: 'roomCreated', code, side: 'white', mode });
-      if (options.log) console.log(`[room ${code}] создана игроком ${player.name}`);
+      let room;
+      try { room = createRoomRecord(mode); } catch (error) { return tellError(peer, error.message); }
+      attachPlayer(room, 'white', player, peer);
+      send(peer, { type: 'roomCreated', code: room.code, side: 'white', mode });
+      if (options.log) console.log(`[room ${room.code}] создана игроком ${player.name}`);
       return;
     }
 
     if (message.type === 'joinRoom') {
+      removeFromMatchQueue(peer);
       if (peer.room) leaveRoom(peer, true);
       const code = typeof message.code === 'string' ? message.code.trim().toUpperCase() : '';
       const room = rooms.get(code);
@@ -369,12 +429,23 @@ function createServer(options = {}) {
       if (room.started || room.players.black) return tellError(peer, 'В этой комнате уже идёт игра.');
       const player = makePlayer(message);
       if (player.error) return tellError(peer, player.error);
-      room.players.black = { ...player, peer };
-      peer.room = room;
-      peer.side = 'black';
-      peer.player = player;
+      attachPlayer(room, 'black', player, peer);
       send(peer, { type: 'roomJoined', code, side: 'black', mode: room.mode });
       startRoom(room);
+      return;
+    }
+
+    if (message.type === 'quickMatch') {
+      enqueueQuickMatch(peer, message);
+      return;
+    }
+
+    if (message.type === 'cancelMatch') {
+      const cancelled = removeFromMatchQueue(peer);
+      send(peer, {
+        type: 'matchCancelled',
+        message: cancelled ? 'Поиск отменён.' : 'Поиск больше не активен.'
+      });
       return;
     }
 
@@ -495,7 +566,7 @@ function createServer(options = {}) {
   });
 
   websocketServer.on('connection', (ws, request) => {
-    const peer = { ws, room: null, side: null, player: null };
+    const peer = { ws, room: null, side: null, player: null, matchQueueEntry: null };
     const clientAddress = request && request.socket && request.socket.remoteAddress || 'unknown';
     clients.add(peer);
     if (options.log) console.log(`[WebSocket] подключён ${clientAddress}`);
