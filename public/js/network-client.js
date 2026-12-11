@@ -169,7 +169,7 @@
       </label>
       <button class="net-button secondary" id="net-join">Подключиться</button>
       <div data-feedback class="net-feedback">${errorText ? escapeHtml(errorText) : ''}</div>
-      <div class="net-help"><strong>Важно:</strong> для игры по Wi‑Fi оба игрока должны открыть игру по адресу компьютера-хоста, который показывает сервер. Для игры через интернет потребуется настроить проброс порта 3000.</div>
+      <div class="net-help"><strong>Важно:</strong> для игры без общей Wi‑Fi сети подключите оба компьютера к одной сети Radmin VPN и передайте сопернику адрес с пометкой Radmin VPN ниже. Если адрес не появился, подключите Radmin VPN и снова создайте комнату. Без VPN для игры через интернет потребуется проброс TCP-порта.</div>
       <button class="net-close-link" id="net-cancel">Отмена</button>
     `;
 
@@ -252,19 +252,43 @@
     const target = content.querySelector('#net-addresses');
     if (!target) return;
     target.textContent = '';
-    const urls = info && Array.isArray(info.lanUrls) ? info.lanUrls : [];
-    if (urls.length) {
-      for (const url of urls) {
+    const urls = info && Array.isArray(info.lanUrls) ? [...new Set(info.lanUrls)] : [];
+    const radminUrls = info && Array.isArray(info.radminUrls) ? [...new Set(info.radminUrls)] : [];
+    const appendHeading = text => {
+      const heading = document.createElement('div');
+      heading.className = 'net-address-heading';
+      heading.textContent = text;
+      target.appendChild(heading);
+    };
+    const appendUrls = values => {
+      for (const url of values) {
         const line = document.createElement('div');
         line.className = 'net-address';
         line.textContent = url;
         target.appendChild(line);
       }
-    } else {
+    };
+
+    if (radminUrls.length) {
+      appendHeading('Radmin VPN — для игрока вне вашей Wi‑Fi сети:');
+      appendUrls(radminUrls);
+    }
+    const otherUrls = urls.filter(url => !radminUrls.includes(url));
+    if (otherUrls.length) {
+      if (radminUrls.length) appendHeading('Другие сетевые адреса:');
+      appendUrls(otherUrls);
+    }
+    if (!urls.length) {
       const line = document.createElement('div');
       line.className = 'net-address';
       line.textContent = window.location.origin;
       target.appendChild(line);
+    }
+    if (!radminUrls.length) {
+      const note = document.createElement('div');
+      note.className = 'net-address-note';
+      note.textContent = 'Radmin VPN-адрес не найден. Подключите Radmin VPN на хосте и создайте комнату заново.';
+      target.appendChild(note);
     }
   }
 

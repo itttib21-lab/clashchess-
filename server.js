@@ -99,15 +99,26 @@ function initialHand(deck, seed, sideSalt) {
   return shuffled.slice(0, 3);
 }
 
-function networkAddresses(port) {
-  const addresses = new Set();
-  const interfaces = os.networkInterfaces();
-  for (const entries of Object.values(interfaces)) {
+function networkInterfaceUrls(port, interfaces = os.networkInterfaces()) {
+  const addresses = [];
+  for (const [name, entries] of Object.entries(interfaces)) {
     for (const entry of entries || []) {
-      if (!entry.internal && (entry.family === 'IPv4' || entry.family === 4)) addresses.add(entry.address);
+      if (!entry.internal && (entry.family === 'IPv4' || entry.family === 4)) {
+        addresses.push({ name, address: entry.address, url: `http://${entry.address}:${port}` });
+      }
     }
   }
-  return [...addresses].sort().map(address => `http://${address}:${port}`);
+  return addresses.sort((a, b) => a.name.localeCompare(b.name) || a.address.localeCompare(b.address));
+}
+
+function networkAddresses(port, interfaces = os.networkInterfaces()) {
+  return [...new Set(networkInterfaceUrls(port, interfaces).map(entry => entry.url))].sort();
+}
+
+function radminAddresses(port, interfaces = os.networkInterfaces()) {
+  return [...new Set(networkInterfaceUrls(port, interfaces)
+    .filter(entry => /radmin/i.test(entry.name))
+    .map(entry => entry.url))].sort();
 }
 
 function contentType(filePath) {
@@ -190,6 +201,7 @@ function createServer(options = {}) {
       jsonResponse(response, 200, {
         port,
         lanUrls: networkAddresses(port),
+        radminUrls: radminAddresses(port),
         localUrl: `http://127.0.0.1:${port}`
       });
       return;
@@ -551,19 +563,25 @@ async function run() {
   const address = await app.listen();
   const actualPort = address.port;
   const localUrl = `http://127.0.0.1:${actualPort}`;
-  const lanUrls = networkAddresses(actualPort);
+  const allUrls = networkAddresses(actualPort);
+  const radminUrls = radminAddresses(actualPort);
+  const radminSet = new Set(radminUrls);
+  const otherUrls = allUrls.filter(url => !radminSet.has(url));
 
   console.log('\n╔════════════════════════════════════════════╗');
   console.log('║       SlashMate — сервер мультиплеера      ║');
   console.log('╚════════════════════════════════════════════╝');
   console.log(`Игра на этом компьютере: ${localUrl}`);
-  if (lanUrls.length) {
-    console.log('Адреса для игроков в той же сети Wi‑Fi:');
-    for (const url of lanUrls) console.log(`  ${url}`);
-  } else {
-    console.log('Сетевой IPv4-адрес не найден. Проверьте подключение к локальной сети.');
+  if (radminUrls.length) {
+    console.log('Адрес Radmin VPN (для удалённого игрока в той же сети Radmin):');
+    for (const url of radminUrls) console.log(`  ${url}`);
   }
-  console.log('\nОставьте это окно открытым, пока играете. Для интернета потребуется пробросить порт TCP 3000.\n');
+  if (otherUrls.length) {
+    console.log('Другие сетевые адреса:');
+    for (const url of otherUrls) console.log(`  ${url}`);
+  }
+  if (!allUrls.length) console.log('Сетевой IPv4-адрес не найден. Проверьте сетевые адаптеры.');
+  console.log(`\nЧтобы играть через Radmin VPN, подключите оба компьютера к одной сети Radmin и используйте адрес с пометкой Radmin VPN.\nОставьте это окно открытым, пока играете. Без VPN для игры через интернет потребуется пробросить TCP-порт ${actualPort}.\n`);
   openBrowser(localUrl);
 
   const stop = async () => {
@@ -582,4 +600,4 @@ if (require.main === module || IS_SEA) {
   });
 }
 
-module.exports = { createServer, networkAddresses };
+module.exports = { createServer, networkAddresses, networkInterfaceUrls, radminAddresses };

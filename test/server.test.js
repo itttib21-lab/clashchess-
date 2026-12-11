@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { WebSocket } = require('ws');
-const { createServer } = require('../server');
+const { createServer, networkInterfaceUrls, radminAddresses } = require('../server');
 
 function makeClient(url) {
   const socket = new WebSocket(url);
@@ -57,6 +57,21 @@ async function startTestServer(t) {
   };
 }
 
+test('detects Radmin VPN IPv4 addresses and excludes loopback and IPv6', () => {
+  const interfaces = {
+    'Radmin VPN': [{ address: '26.10.20.30', family: 'IPv4', internal: false }],
+    'Ethernet 2': [{ address: '192.168.1.40', family: 4, internal: false }],
+    'Loopback Pseudo-Interface 1': [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    'Radmin VPN IPv6': [{ address: 'fe80::1', family: 'IPv6', internal: false }]
+  };
+
+  assert.deepEqual(networkInterfaceUrls(3000, interfaces), [
+    { name: 'Ethernet 2', address: '192.168.1.40', url: 'http://192.168.1.40:3000' },
+    { name: 'Radmin VPN', address: '26.10.20.30', url: 'http://26.10.20.30:3000' }
+  ]);
+  assert.deepEqual(radminAddresses(3000, interfaces), ['http://26.10.20.30:3000']);
+});
+
 test('serves the game and reports the selected local port', async t => {
   const { httpUrl } = await startTestServer(t);
   const page = await fetch(httpUrl);
@@ -68,6 +83,8 @@ test('serves the game and reports the selected local port', async t => {
   const info = await infoResponse.json();
   assert.equal(info.port, Number(new URL(httpUrl).port));
   assert.equal(info.localUrl, httpUrl);
+  assert.ok(Array.isArray(info.radminUrls));
+  assert.ok(info.radminUrls.every(url => info.lanUrls.includes(url)));
 
   const traversal = await fetch(`${httpUrl}/%2e%2e/server.js`);
   assert.notEqual(traversal.status, 200);
