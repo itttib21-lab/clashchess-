@@ -465,21 +465,28 @@ function createServer(options = {}) {
 
   httpServer.on('upgrade', (request, socket, head) => {
     let pathname;
-    try { pathname = new URL(request.url, 'http://localhost').pathname; } catch (_) { socket.destroy(); return; }
+    try { pathname = new URL(request.url, 'http://localhost').pathname; } catch (_) {
+      if (options.log) console.warn('[WebSocket] отклонён некорректный URL upgrade-запроса.');
+      socket.destroy();
+      return;
+    }
     const origin = request.headers.origin;
     if (origin) {
       try {
         if (new URL(origin).host !== request.headers.host) {
+          if (options.log) console.warn(`[WebSocket] отклонён Origin ${origin}; Host запроса: ${request.headers.host}`);
           socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
           socket.destroy();
           return;
         }
       } catch (_) {
+        if (options.log) console.warn(`[WebSocket] отклонён некорректный Origin: ${origin}`);
         socket.destroy();
         return;
       }
     }
     if (pathname !== '/ws') {
+      if (options.log) console.warn(`[WebSocket] отклонён запрос по пути ${pathname}`);
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -487,9 +494,11 @@ function createServer(options = {}) {
     websocketServer.handleUpgrade(request, socket, head, ws => websocketServer.emit('connection', ws, request));
   });
 
-  websocketServer.on('connection', ws => {
+  websocketServer.on('connection', (ws, request) => {
     const peer = { ws, room: null, side: null, player: null };
+    const clientAddress = request && request.socket && request.socket.remoteAddress || 'unknown';
     clients.add(peer);
+    if (options.log) console.log(`[WebSocket] подключён ${clientAddress}`);
     ws.on('message', data => {
       let message;
       try { message = JSON.parse(data.toString('utf8')); } catch (_) { tellError(peer, 'Сообщение не является корректным JSON.'); return; }
@@ -498,8 +507,9 @@ function createServer(options = {}) {
         tellError(peer, 'Внутренняя ошибка сервера.');
       }
     });
-    ws.on('close', () => {
+    ws.on('close', code => {
       clients.delete(peer);
+      if (options.log) console.log(`[WebSocket] отключён ${clientAddress}, code=${code}`);
       leaveRoom(peer, true);
     });
     ws.on('error', error => { if (options.log) console.error('Ошибка WebSocket:', error.message); });

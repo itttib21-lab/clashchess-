@@ -28,18 +28,34 @@
       const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const address = `${scheme}//${window.location.host}/ws`;
       connecting = new Promise((resolve, reject) => {
+        let opened = false;
         let settled = false;
+        let timeoutId = null;
         let ws;
-        try { ws = new WebSocket(address); } catch (error) {
+        const fail = error => {
+          if (settled) return;
+          settled = true;
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
           connecting = null;
           reject(error);
+        };
+
+        try { ws = new WebSocket(address); } catch (error) {
+          connecting = null;
+          reject(new Error(`Не удалось открыть соединение с ${address}: ${error.message}`));
           return;
         }
         socket = ws;
+        timeoutId = window.setTimeout(() => {
+          fail(new Error(`Сервер не ответил за 12 секунд (${address}). Проверьте адрес, запуск сервера и брандмауэр.`));
+          try { ws.close(); } catch (_) {}
+        }, 12000);
 
         ws.addEventListener('open', () => {
           if (socket !== ws) return;
+          opened = true;
           settled = true;
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
           connecting = null;
           emit('connectionOpen');
           resolve();
@@ -52,21 +68,18 @@
         });
 
         ws.addEventListener('error', () => {
-          emit('connectionError');
-          if (!settled) {
-            settled = true;
-            connecting = null;
-            reject(new Error('Не удалось подключиться к серверу. Проверьте, что SlashMate-Server.exe запущен.'));
-          }
+          emit('connectionError', { address });
+          fail(new Error(`Не удалось подключиться к серверу ${address}. Откройте игру по адресу хоста и проверьте, что сервер запущен.`));
         });
 
-        ws.addEventListener('close', () => {
+        ws.addEventListener('close', event => {
           if (socket === ws) socket = null;
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
           connecting = null;
-          emit('connectionClosed');
+          if (opened) emit('connectionClosed', { address, code: event.code, reason: event.reason });
           if (!settled) {
             settled = true;
-            reject(new Error('Соединение с сервером закрыто.'));
+            reject(new Error(`Соединение с сервером не установлено (${address}, код ${event.code || 'неизвестен'}).`));
           }
         });
       });
@@ -340,10 +353,12 @@
       const feedbackBox = content.querySelector('[data-feedback]');
       if (feedbackBox) feedbackBox.textContent = message.message || 'Соперник отключился.';
     });
-    subscribe('connectionClosed', () => {
+    subscribe('connectionClosed', message => {
       const feedbackBox = content.querySelector('[data-feedback]');
       if (overlay.classList.contains('is-open') && feedbackBox) {
-        feedback('Соединение с сервером потеряно. Проверьте, что сервер всё ещё запущен.');
+        const code = Number.isInteger(message?.code) ? ` (код ${message.code})` : '';
+        feedback(`Соединение с сервером потеряно${code}. Проверьте адрес хоста и что сервер всё ещё запущен.`);
+        content.querySelectorAll('button').forEach(button => { button.disabled = false; });
       }
     });
     content.querySelector('#net-name')?.focus();
