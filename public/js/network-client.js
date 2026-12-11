@@ -113,6 +113,7 @@
   let currentOptions = null;
   let subscriptions = [];
   let roomCode = '';
+  let previousGameInputEnabled = null;
 
   const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -127,7 +128,22 @@
     subscriptions = [];
   }
 
+  // Phaser listens for some pointer events globally; pause its input manager while the DOM dialog is open.
+  function pauseGameInput() {
+    const input = window.SLASHMATE_GAME && window.SLASHMATE_GAME.input;
+    if (!input) return;
+    if (previousGameInputEnabled === null) previousGameInputEnabled = input.enabled !== false;
+    input.enabled = false;
+  }
+
+  function restoreGameInput() {
+    const input = window.SLASHMATE_GAME && window.SLASHMATE_GAME.input;
+    if (input && previousGameInputEnabled !== null) input.enabled = previousGameInputEnabled;
+    previousGameInputEnabled = null;
+  }
+
   function show() {
+    pauseGameInput();
     overlay.hidden = false;
     overlay.classList.add('is-open');
     overlay.setAttribute('aria-hidden', 'false');
@@ -139,6 +155,7 @@
     roomCode = '';
     overlay.classList.remove('is-open');
     overlay.setAttribute('aria-hidden', 'true');
+    restoreGameInput();
     window.setTimeout(() => { if (!overlay.classList.contains('is-open')) overlay.hidden = true; }, 180);
     if (options.disconnect) network.disconnect();
     currentOptions = null;
@@ -336,7 +353,11 @@
 
   overlay.querySelector('[data-net-backdrop]')?.addEventListener('click', () => close({ leave: true, disconnect: true }));
   overlay.querySelector('.net-panel')?.addEventListener('click', event => event.stopPropagation());
-  document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && overlay.classList.contains('is-open')) close({ leave: true, disconnect: true });
+  overlay.addEventListener('keydown', event => {
+    event.stopPropagation();
+    if (event.key === 'Escape' && overlay.classList.contains('is-open')) {
+      event.preventDefault();
+      close({ leave: true, disconnect: true });
+    }
   });
 })();

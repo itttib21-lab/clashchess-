@@ -2740,6 +2740,7 @@ const game=new Phaser.Game({type:Phaser.AUTO,parent:'game',width:gw(),height:gh(
 input:{activePointers:3,touch:{capture:true}},disableContextMenu:true,
 scale:{mode:Phaser.Scale.NONE,width:gw(),height:gh(),zoom:1/DPR},
 scene:[Boot,Lobby,Main]});
+window.SLASHMATE_GAME=game;
 let rzT=0;function fitGame(){try{game.scale.setZoom(1/DPR);game.scale.resize(gw(),gh());}catch(e){}}
 ['resize','orientationchange','fullscreenchange'].forEach(ev=>window.addEventListener(ev,()=>{fitGame();clearTimeout(rzT);rzT=setTimeout(fitGame,250);}));
 const portraitMQ=window.matchMedia('(orientation: portrait) and (max-width: 900px)');
