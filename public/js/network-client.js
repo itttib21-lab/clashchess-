@@ -1,9 +1,59 @@
 (function () {
   'use strict';
 
+  const PUBLIC_MATCHMAKING_URL = 'https://clashchess-q5i2.onrender.com';
   const listeners = new Map();
+  const intentionalClosures = new WeakSet();
   let socket = null;
-  let connecting = null;
+  let socketAddress = '';
+  let connectionAttempt = null;
+
+  function makeSocketAddress(serverUrl) {
+    const pageUrl = `${window.location.protocol}//${window.location.host}/`;
+    let endpoint;
+    try { endpoint = new URL(serverUrl || pageUrl, pageUrl); } catch (_) {
+      throw new Error(`Некорректный адрес сервера: ${serverUrl || pageUrl}`);
+    }
+    if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') {
+      throw new Error('Адрес сервера должен начинаться с http:// или https://.');
+    }
+    const scheme = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${scheme}//${endpoint.host}/ws`;
+  }
+
+  function delay(milliseconds) {
+    return new Promise(resolve => window.setTimeout(resolve, milliseconds));
+  }
+
+  async function fetchWithTimeout(url, timeoutMs) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+    try { return await fetch(url, { cache: 'no-store', signal: controller.signal }); }
+    finally { window.clearTimeout(timeoutId); }
+  }
+
+  async function waitForPublicMatchmakingServer(onStatus) {
+    const healthUrl = new URL('/healthz', PUBLIC_MATCHMAKING_URL).href;
+    const deadline = Date.now() + 120000;
+    let lastStatus = 'ожидается запуск';
+    while (Date.now() < deadline) {
+      onStatus('Пробуждаем общий сервер поиска…');
+      try {
+        const response = await fetchWithTimeout(healthUrl, 8000);
+        if (response.ok) {
+          const health = await response.json();
+          if (health && health.ok === true) return;
+          lastStatus = 'сервер ответил, но ещё не готов';
+        } else {
+          lastStatus = `HTTP ${response.status}`;
+        }
+      } catch (error) {
+        lastStatus = error && error.name === 'AbortError' ? 'сервер пока запускается' : 'нет ответа от сервера';
+      }
+      await delay(2000);
+    }
+    throw new Error(`Публичный сервер не запустился за 2 минуты (${lastStatus}). Попробуйте ещё раз.`);
+  }
 
   function emit(type, payload) {
     const current = listeners.get(type);
@@ -21,69 +71,93 @@
       return () => listeners.get(type)?.delete(listener);
     },
 
-    connect() {
-      if (socket && socket.readyState === WebSocket.OPEN) return Promise.resolve();
-      if (connecting) return connecting;
+    connect(serverUrl) {
+      let address;
+      try { address = makeSocketAddress(serverUrl); } catch (error) { return Promise.reject(error); }
+      if (socket && socket.readyState === WebSocket.OPEN && socketAddress === address) return Promise.resolve();
+      if (connectionAttempt) {
+        if (connectionAttempt.address === address) return connectionAttempt.promise;
+        return Promise.reject(new Error('Уже подключаемся к другому серверу. Подождите завершения попытки и повторите.'));
+      }
 
-      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const address = `${scheme}//${window.location.host}/ws`;
-      connecting = new Promise((resolve, reject) => {
-        let opened = false;
-        let settled = false;
-        let timeoutId = null;
-        let ws;
-        const fail = error => {
-          if (settled) return;
-          settled = true;
-          if (timeoutId !== null) window.clearTimeout(timeoutId);
-          connecting = null;
-          reject(error);
-        };
+      if (socket && socket.readyState < WebSocket.CLOSING) {
+        const previousSocket = socket;
+        intentionalClosures.add(previousSocket);
+        socket = null;
+        socketAddress = '';
+        try { previousSocket.close(); } catch (_) {}
+      }
 
-        try { ws = new WebSocket(address); } catch (error) {
-          connecting = null;
-          reject(new Error(`Не удалось открыть соединение с ${address}: ${error.message}`));
+      let ws;
+      try { ws = new WebSocket(address); } catch (error) {
+        return Promise.reject(new Error(`Не удалось открыть соединение с ${address}: ${error.message}`));
+      }
+      let resolveAttempt;
+      let rejectAttempt;
+      const promise = new Promise((resolve, reject) => {
+        resolveAttempt = resolve;
+        rejectAttempt = reject;
+      });
+      const attempt = { address, ws, promise, opened: false, settled: false, timeoutId: null };
+      connectionAttempt = attempt;
+      socket = ws;
+
+      const fail = error => {
+        if (attempt.settled) return;
+        attempt.settled = true;
+        if (attempt.timeoutId !== null) window.clearTimeout(attempt.timeoutId);
+        if (connectionAttempt === attempt) connectionAttempt = null;
+        rejectAttempt(error);
+      };
+
+      attempt.timeoutId = window.setTimeout(() => {
+        fail(new Error(`Сервер не ответил за 12 секунд (${address}). Проверьте интернет и доступность сервера.`));
+        try { ws.close(); } catch (_) {}
+      }, 12000);
+
+      ws.addEventListener('open', () => {
+        if (socket !== ws || connectionAttempt !== attempt) {
+          intentionalClosures.add(ws);
+          try { ws.close(); } catch (_) {}
           return;
         }
-        socket = ws;
-        timeoutId = window.setTimeout(() => {
-          fail(new Error(`Сервер не ответил за 12 секунд (${address}). Проверьте адрес, запуск сервера и брандмауэр.`));
-          try { ws.close(); } catch (_) {}
-        }, 12000);
-
-        ws.addEventListener('open', () => {
-          if (socket !== ws) return;
-          opened = true;
-          settled = true;
-          if (timeoutId !== null) window.clearTimeout(timeoutId);
-          connecting = null;
-          emit('connectionOpen');
-          resolve();
-        });
-
-        ws.addEventListener('message', event => {
-          let message;
-          try { message = JSON.parse(event.data); } catch (_) { return; }
-          if (message && typeof message.type === 'string') emit(message.type, message);
-        });
-
-        ws.addEventListener('error', () => {
-          emit('connectionError', { address });
-          fail(new Error(`Не удалось подключиться к серверу ${address}. Откройте игру по адресу хоста и проверьте, что сервер запущен.`));
-        });
-
-        ws.addEventListener('close', event => {
-          if (socket === ws) socket = null;
-          if (timeoutId !== null) window.clearTimeout(timeoutId);
-          connecting = null;
-          if (opened) emit('connectionClosed', { address, code: event.code, reason: event.reason });
-          if (!settled) {
-            settled = true;
-            reject(new Error(`Соединение с сервером не установлено (${address}, код ${event.code || 'неизвестен'}).`));
-          }
-        });
+        attempt.opened = true;
+        attempt.settled = true;
+        socketAddress = address;
+        if (attempt.timeoutId !== null) window.clearTimeout(attempt.timeoutId);
+        connectionAttempt = null;
+        emit('connectionOpen', { address });
+        resolveAttempt();
       });
-      return connecting;
+
+      ws.addEventListener('message', event => {
+        let message;
+        try { message = JSON.parse(event.data); } catch (_) { return; }
+        if (message && typeof message.type === 'string') emit(message.type, message);
+      });
+
+      ws.addEventListener('error', () => {
+        emit('connectionError', { address });
+        fail(new Error(`Не удалось подключиться к серверу ${address}. Проверьте интернет-соединение и доступность сервера.`));
+      });
+
+      ws.addEventListener('close', event => {
+        if (socket === ws) {
+          socket = null;
+          socketAddress = '';
+        }
+        if (attempt.timeoutId !== null) window.clearTimeout(attempt.timeoutId);
+        if (connectionAttempt === attempt) connectionAttempt = null;
+        const intentional = intentionalClosures.has(ws);
+        if (intentional) intentionalClosures.delete(ws);
+        if (attempt.opened && !intentional) emit('connectionClosed', { address, code: event.code, reason: event.reason });
+        if (!attempt.settled) {
+          attempt.settled = true;
+          rejectAttempt(new Error(`Соединение с сервером не установлено (${address}, код ${event.code || 'неизвестен'}).`));
+        }
+      });
+
+      return promise;
     },
 
     send(message) {
@@ -104,8 +178,12 @@
     disconnect() {
       const oldSocket = socket;
       socket = null;
-      connecting = null;
-      if (oldSocket && oldSocket.readyState < WebSocket.CLOSING) oldSocket.close();
+      socketAddress = '';
+      connectionAttempt = null;
+      if (oldSocket && oldSocket.readyState < WebSocket.CLOSING) {
+        intentionalClosures.add(oldSocket);
+        oldSocket.close();
+      }
     },
 
     async getServerInfo() {
@@ -188,7 +266,7 @@
     content.innerHTML = `
       <div class="net-kicker">ИГРА ПО СЕТИ</div>
       <h2>Мультиплеер</h2>
-      <p class="net-lead">Нажмите «Найти матч», чтобы автоматически встретить соперника на этом сервере. Для общего поиска оба игрока должны открыть один и тот же публичный адрес сервера.</p>
+      <p class="net-lead">«Найти матч» автоматически подключается к общему публичному серверу, даже если вы запустили игру через EXE. Комнаты по коду продолжают работать через сервер этого компьютера (LAN/Radmin VPN).</p>
       <label class="net-label">Ваше имя
         <input id="net-name" maxlength="20" autocomplete="nickname" placeholder="Например, Игрок" value="${escapeHtml(savedName)}">
       </label>
@@ -200,7 +278,7 @@
       </label>
       <button class="net-button secondary" id="net-join">Подключиться</button>
       <div data-feedback class="net-feedback">${errorText ? escapeHtml(errorText) : ''}</div>
-      <div class="net-help"><strong>Важно:</strong> для игры без общей Wi‑Fi сети подключите оба компьютера к одной сети Radmin VPN и передайте сопернику адрес с пометкой Radmin VPN ниже. Если адрес не появился, подключите Radmin VPN и снова создайте комнату. Без VPN для игры через интернет потребуется проброс TCP-порта.</div>
+      <div class="net-help"><strong>Быстрый поиск:</strong> автоматически использует общий сервер в интернете. Для создания комнат по коду и игры по LAN/Radmin VPN по-прежнему используйте адрес компьютера-хоста.</div>
       <button class="net-close-link" id="net-cancel">Отмена</button>
     `;
 
@@ -216,9 +294,10 @@
     content.querySelector('#net-find').addEventListener('click', async event => {
       const button = event.currentTarget;
       button.disabled = true;
-      feedback('Подключаемся к серверу поиска…', 'working');
+      feedback('Пробуждаем общий сервер поиска…', 'working');
       try {
-        await network.connect();
+        await waitForPublicMatchmakingServer(message => feedback(message, 'working'));
+        await network.connect(PUBLIC_MATCHMAKING_URL);
         const sent = network.send({
           type: 'quickMatch', name: saveName(), deck, masters,
           mode: currentOptions?.mode || 'standard'

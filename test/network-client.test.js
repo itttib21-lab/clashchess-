@@ -64,7 +64,7 @@ function loadClient() {
     getElementById(id) { return id === 'net-dialog' ? overlay : content; },
     addEventListener() {}
   };
-  vm.runInNewContext(clientSource, { window, document, WebSocket: FakeWebSocket, console });
+  vm.runInNewContext(clientSource, { window, document, WebSocket: FakeWebSocket, URL, console });
   return { network: window.SlashMateNet, WebSocket: FakeWebSocket, timers };
 }
 
@@ -82,6 +82,38 @@ test('initial WebSocket failure is reported once and is not mislabeled as a lost
 
   await assert.rejects(pending, /Не удалось подключиться к серверу ws:\/\/host\.example:3000\/ws/);
   assert.equal(closeEvents, 0);
+});
+
+test('connects to the configured public matchmaking server over secure WebSocket', async () => {
+  const { network, WebSocket } = loadClient();
+  const pending = network.connect('https://clashchess-q5i2.onrender.com');
+  const socket = WebSocket.last;
+  assert.equal(socket.url, 'wss://clashchess-q5i2.onrender.com/ws');
+  socket.readyState = WebSocket.OPEN;
+  socket.dispatch('open');
+  await pending;
+  assert.equal(network.connected, true);
+});
+
+test('switches from the local room server to the public matchmaking server without a false disconnect', async () => {
+  const { network, WebSocket } = loadClient();
+  let unexpectedDisconnects = 0;
+  network.on('connectionClosed', () => { unexpectedDisconnects += 1; });
+
+  const localPending = network.connect();
+  const localSocket = WebSocket.last;
+  localSocket.readyState = WebSocket.OPEN;
+  localSocket.dispatch('open');
+  await localPending;
+
+  const publicPending = network.connect('https://clashchess-q5i2.onrender.com');
+  const publicSocket = WebSocket.last;
+  assert.equal(localSocket.closeCalled, true);
+  assert.equal(publicSocket.url, 'wss://clashchess-q5i2.onrender.com/ws');
+  publicSocket.readyState = WebSocket.OPEN;
+  publicSocket.dispatch('open');
+  await publicPending;
+  assert.equal(unexpectedDisconnects, 0);
 });
 
 test('a connection attempt times out with an actionable address and server hint', async () => {

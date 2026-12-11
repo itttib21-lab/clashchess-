@@ -121,6 +121,25 @@ function radminAddresses(port, interfaces = os.networkInterfaces()) {
     .map(entry => entry.url))].sort();
 }
 
+function isLocalBrowserOrigin(originUrl) {
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
+  const hostname = originUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  const octets = hostname.split('.').map(Number);
+  if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) return false;
+  const [first, second] = octets;
+  return first === 10 || first === 127 || first === 26 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) ||
+    (first === 169 && second === 254);
+}
+
+function isAllowedWebSocketOrigin(origin, requestHost) {
+  let originUrl;
+  try { originUrl = new URL(origin); } catch (_) { return false; }
+  return originUrl.host.toLowerCase() === String(requestHost || '').toLowerCase() || isLocalBrowserOrigin(originUrl);
+}
+
 function contentType(filePath) {
   const extension = path.extname(filePath).toLowerCase();
   return ({
@@ -140,13 +159,14 @@ function contentType(filePath) {
   })[extension] || 'application/octet-stream';
 }
 
-function jsonResponse(response, statusCode, value) {
+function jsonResponse(response, statusCode, value, extraHeaders = {}) {
   const body = Buffer.from(JSON.stringify(value));
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders
   });
   response.end(body);
 }
@@ -240,7 +260,9 @@ function createServer(options = {}) {
       return;
     }
     if (pathname === '/healthz') {
-      jsonResponse(response, 200, { ok: true, rooms: rooms.size, waitingPlayers: matchQueue.length });
+      jsonResponse(response, 200, { ok: true, rooms: rooms.size, waitingPlayers: matchQueue.length }, {
+        'Access-Control-Allow-Origin': '*'
+      });
       return;
     }
 
@@ -542,19 +564,11 @@ function createServer(options = {}) {
       return;
     }
     const origin = request.headers.origin;
-    if (origin) {
-      try {
-        if (new URL(origin).host !== request.headers.host) {
-          if (options.log) console.warn(`[WebSocket] отклонён Origin ${origin}; Host запроса: ${request.headers.host}`);
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-      } catch (_) {
-        if (options.log) console.warn(`[WebSocket] отклонён некорректный Origin: ${origin}`);
-        socket.destroy();
-        return;
-      }
+    if (origin && !isAllowedWebSocketOrigin(origin, request.headers.host)) {
+      if (options.log) console.warn(`[WebSocket] отклонён Origin ${origin}; Host запроса: ${request.headers.host}`);
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
     }
     if (pathname !== '/ws') {
       if (options.log) console.warn(`[WebSocket] отклонён запрос по пути ${pathname}`);

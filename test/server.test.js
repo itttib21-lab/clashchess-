@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const { WebSocket } = require('ws');
 const { createServer, networkInterfaceUrls, radminAddresses } = require('../server');
 
-function makeClient(url) {
-  const socket = new WebSocket(url);
+function makeClient(url, options = {}) {
+  const socket = new WebSocket(url, options);
   const messages = [];
   const waiters = [];
 
@@ -78,9 +78,9 @@ test('serves the game and reports the selected local port', async t => {
   assert.equal(page.status, 200);
   const pageHtml = await page.text();
   assert.match(pageHtml, /SlashMate/);
-  assert.match(pageHtml, /network-client\.js\?v=5/);
+  assert.match(pageHtml, /network-client\.js\?v=6/);
 
-  const client = await fetch(`${httpUrl}/js/network-client.js?v=5`);
+  const client = await fetch(`${httpUrl}/js/network-client.js?v=6`);
   assert.equal(client.status, 200);
   assert.equal(client.headers.get('cache-control'), 'no-store');
 
@@ -92,15 +92,32 @@ test('serves the game and reports the selected local port', async t => {
   assert.ok(Array.isArray(info.radminUrls));
   assert.ok(info.radminUrls.every(url => info.lanUrls.includes(url)));
 
+  const health = await fetch(`${httpUrl}/healthz`, { headers: { Origin: 'http://127.0.0.1:4173' } });
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get('access-control-allow-origin'), '*');
+
   const traversal = await fetch(`${httpUrl}/%2e%2e/server.js`);
   assert.notEqual(traversal.status, 200);
 });
 
+test('accepts loopback-origin clients that use the public matchmaking server from the EXE', async t => {
+  const { wsUrl } = await startTestServer(t);
+  const client = makeClient(wsUrl, { origin: 'http://127.0.0.1:4173' });
+  t.after(() => { try { client.socket.terminate(); } catch (_) {} });
+
+  await new Promise((resolve, reject) => {
+    client.socket.once('open', resolve);
+    client.socket.once('error', reject);
+  });
+  assert.equal((await client.waitFor('connected')).protocol, 1);
+});
+
 test('quick match pairs online players by mode and lets a player cancel the queue', async t => {
   const { httpUrl, wsUrl } = await startTestServer(t);
-  const first = makeClient(wsUrl);
-  const otherMode = makeClient(wsUrl);
-  const second = makeClient(wsUrl);
+  const localAppOrigin = { origin: 'http://127.0.0.1:4173' };
+  const first = makeClient(wsUrl, localAppOrigin);
+  const otherMode = makeClient(wsUrl, localAppOrigin);
+  const second = makeClient(wsUrl, localAppOrigin);
   const peers = [first, otherMode, second];
   t.after(() => {
     for (const peer of peers) {
