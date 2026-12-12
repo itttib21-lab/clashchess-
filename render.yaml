@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: slashmate-matchmaking
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: SLASHMATE_NO_OPEN
+        value: "1"
